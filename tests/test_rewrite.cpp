@@ -35,6 +35,9 @@ static bool same(const std::uint8_t* a, const Effect& e) { return std::memcmp(a,
 
 int main()
 {
+    // The material hash: Jenkins one-at-a-time, as the game hashes names ("adder" is 0xB779A091).
+    CHECK(joaat("adder") == 0xB779A091u && joaat("ADDER") == 0xB779A091u);
+    CHECK(surface_of(joaat("GRAVEL_SMALL")) == Surface::Loose && surface_of(joaat("GRASS")) == Surface::Grass && surface_of(12345u) == Surface::Grip);
     const std::uint8_t digits[] = {'1','2','3','4','5','6','7','8','9'};
     CHECK(~crc32(digits, 9) == 0xCBF43926u);
 
@@ -119,6 +122,7 @@ int main()
         CHECK(r == before);
 
         // Skid, kicks: the push is firm over the whole pull on both triggers...
+        cfg.tick_pulse = true;
         r = larp_report(bt, nullptr, nullptr);
         CHECK(rewrite(r.data(), r.size(), cfg, skid, st));
         CHECK(r[c + 10] == 0x21 && r[c + 11] == 0xFF && r[c + 12] == 0x03);
@@ -131,12 +135,43 @@ int main()
         CHECK(rewrite(r.data(), r.size(), cfg, between, st));
         CHECK(same(&r[c + 10], brake) && same(&r[c + 21], encode_curve(cfg.brake_curve)));
 
-        // Skid, buzz: the pad's vibration mode at tick_hz.
+        // Skid, recoil (the default): knocks from halfway down, half as hard and a
+        // little slower on a light skid...
         cfg.tick_pulse = false;
+        Inputs light = skid;
+        light.tick = 2;
         r = larp_report(bt, nullptr, nullptr);
-        CHECK(rewrite(r.data(), r.size(), cfg, skid, st));
-        CHECK(r[c + 10] == 0x26 && r[c + 21] == 0x26 && r[c + 19] == 11 && r[c + 30] == 11);
+        CHECK(rewrite(r.data(), r.size(), cfg, light, st));
+        CHECK(same(&r[c + 10], encode_ticks(4, 8, 4)) && same(&r[c + 21], encode_ticks(4, 8, 4)));
         if (bt) CHECK(bt_crc_ok(r));
+        // ...full strength and a little faster on a full drift.
+        Inputs full = skid;
+        full.tick = 8;
+        r = larp_report(bt, nullptr, nullptr);
+        CHECK(rewrite(r.data(), r.size(), cfg, full, st));
+        CHECK(same(&r[c + 10], encode_ticks(8, 10, 4)) && same(&r[c + 21], encode_ticks(8, 10, 4)));
+        // On gravel the same drift knocks softer and slower; on ice barely.
+        full.surface = Surface::Loose;
+        r = larp_report(bt, nullptr, nullptr);
+        CHECK(rewrite(r.data(), r.size(), cfg, full, st));
+        CHECK(same(&r[c + 10], encode_ticks(6, 7, 4)));
+        full.surface = Surface::Ice;
+        r = larp_report(bt, nullptr, nullptr);
+        CHECK(rewrite(r.data(), r.size(), cfg, full, st));
+        CHECK(same(&r[c + 10], encode_ticks(3, 5, 4)));
+        // surfaces=0: the ground doesn't matter.
+        cfg.surfaces = false;
+        r = larp_report(bt, nullptr, nullptr);
+        CHECK(rewrite(r.data(), r.size(), cfg, full, st));
+        CHECK(same(&r[c + 10], encode_ticks(8, 10, 4)));
+        cfg.surfaces = true;
+        full.surface = Surface::Grip;
+        // Buzz: softer on the light skid, at tick_hz.
+        cfg.tick_recoil = false;
+        r = larp_report(bt, nullptr, nullptr);
+        CHECK(rewrite(r.data(), r.size(), cfg, light, st));
+        CHECK(same(&r[c + 10], encode_ticks(2, 10, 4)));
+        cfg.tick_recoil = true;
         cfg.tick_pulse = true;
 
         // Ticks off for this type: no ticks even when skidding.
@@ -256,41 +291,52 @@ int main()
         base.brake_custom = true;
         base.brake_curve = {0, 1, 3, 5, 6, 6, 5, 4, 3, 3};
 
-        // Shifting keeps the finish and moves the start.
-        Curve s = shift_curve(base.curve, 1);
+        // Moving by part of a zone and scaling keep the finish.
+        Curve s = reshape(base.curve, 1.0f, 1.0f);
         CHECK(s[0] == 0 && s[1] == 0 && s[2] == 1 && s[9] == 5);
-        s = shift_curve(base.curve, -1);
-        CHECK(s[0] == 1 && s[9] == 5);
+        s = reshape(base.curve, 0.0f, 1.0f);
+        CHECK(s == base.curve);
+        s = reshape(base.curve, 0.0f, 1.6f);
+        CHECK(s[9] == 8 && s[1] == 2);
 
-        // Same model, same feel, every time.
-        CarStats a{0x1111, 1400, 60};
-        Config x = personalize(base, a), y = personalize(base, a);
+        // Same stats, same feel, every time, whatever the model.
+        CarStats a{0x1111, 1400, 60, 2.0f, 4.6f};
+        Config x = personalize(base, a), y = personalize(base, CarStats{0x9999, 1400, 60, 2.0f, 4.6f});
         CHECK(x.curve == y.curve && x.brake_curve == y.brake_curve && x.tick_hz == y.tick_hz &&
-              x.strength == y.strength);
+              x.tick_strength == y.tick_strength);
 
-        // Different models of the same type and weight: not all the same.
+        // Every stat moves the feel: 20 cars a little apart in weight, speed,
+        // grip and length come out (nearly) all different.
         int differ = 0;
-        for (std::uint64_t m = 1; m <= 20; ++m) {
-            Config p = personalize(base, CarStats{m * 0x9E37ull, 1400, 60});
-            if (p.curve != x.curve || p.brake_curve != x.brake_curve || p.tick_hz != x.tick_hz)
+        Curve prev_t{}, prev_b{};
+        for (int k = 0; k < 20; ++k) {
+            Config p = personalize(base, CarStats{0, 1000.0f + 90.0f * k, 40.0f + 1.5f * k,
+                                                  1.5f + 0.06f * k, 4.0f + 0.1f * k});
+            if (k > 0 && (p.curve != prev_t || p.brake_curve != prev_b))
                 ++differ;
-            // Always valid.
-            CHECK(p.tick_hz >= 5 && p.tick_hz <= 20 && p.tick_strength >= 1 && p.tick_strength <= 8);
+            prev_t = p.curve;
+            prev_b = p.brake_curve;
+            CHECK(p.tick_hz >= 4 && p.tick_hz <= 20 && p.tick_strength >= 1 && p.tick_strength <= 8);
             for (int z = 0; z < 10; ++z)
                 CHECK(p.curve[z] <= 8 && p.brake_curve[z] <= 8);
         }
         CHECK(differ >= 15);
 
-        // Heavier: stiffer throttle and brake, slower ticks.
+        // Heavier: stiffer throttle and brake, slower, harder knocks.
         Config light = personalize(base, CarStats{0x2222, 300, 50});
         Config heavy = personalize(base, CarStats{0x2222, 6000, 50});
-        CHECK(heavy.strength > light.strength);
-        CHECK(heavy.brake_strength > light.brake_strength);
+        int lt = 0, ht = 0, lb = 0, hb = 0;
+        for (int z = 0; z < 10; ++z) {
+            lt += light.curve[z]; ht += heavy.curve[z];
+            lb += light.brake_curve[z]; hb += heavy.brake_curve[z];
+        }
+        CHECK(ht > lt && hb > lb);
         CHECK(heavy.tick_hz < light.tick_hz);
+        CHECK(heavy.tick_strength > light.tick_strength);
 
         // Unknown stats still give a valid config.
         Config u = personalize(base, CarStats{0, 0, 0});
-        CHECK(u.strength >= 10 && u.tick_hz >= 5);
+        CHECK(u.strength >= 10 && u.tick_hz >= 4);
     }
 
     std::printf(failures ? "%d failure(s)\n" : "all tests passed\n", failures);

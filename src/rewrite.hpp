@@ -1,4 +1,4 @@
-// Kickback: the report logic, kept free of Windows calls so it can be tested.
+﻿// Kickback: the report logic, kept free of Windows calls so it can be tested.
 //
 // larp writes DualSense output reports itself (USB 0x02, Bluetooth 0x31 with a
 // CRC). Byte `common` is valid_flag0: 0x04 means the R2 effect in the report is
@@ -82,12 +82,13 @@ inline Effect encode_curve(const Curve& zones)
 
 // Pulses over the whole pull at `hz`, `amplitude` 1..8: the trigger kicks back
 // like a gun firing on full auto.
-inline Effect encode_ticks(std::uint8_t amplitude, std::uint8_t hz)
+inline Effect encode_ticks(std::uint8_t amplitude, std::uint8_t hz, int from_zone = 0)
 {
     if (amplitude == 0 || hz == 0)
         return Effect{kModeOff};
     Curve z{};
-    z.fill(amplitude);
+    for (int i = from_zone < 0 ? 0 : (from_zone > 9 ? 9 : from_zone); i < 10; ++i)
+        z[i] = amplitude;
     Effect e = encode_zones(z, kModeVibration);
     e[9] = hz;
     return e;
@@ -130,15 +131,100 @@ struct Config {
     Curve brake_curve{0, 0, 0, 2, 3, 5, 5, 3, 2, 2};
     // Ticks on both triggers when the tyres skid or the engine revs high
     bool ticks = true;
-    int tick_hz = 11;            // about an assault rifle's rate of fire
+    int tick_hz = 10;            // knocks per second for an average car (heavier: slower)
+    int tick_from = 4;           // recoil/buzz: knocks from this zone (0..9) of the pull on
     int tick_strength = 8;       // 1..8: how hard a kick pushes at the strongest skid or rev
-    // true = kicks: the trigger pushes back hard tick_hz times a second
-    // (sent by the plugin), false = the pad's own vibration mode (can whine)
-    bool tick_pulse = true;
+    // tick_feel: recoil (default) = the pad's vibration mode at full strength,
+    // a hard knock tick_hz times a second at any trigger position; buzz = the same,
+    // softer with lighter skids; kick = resistance pushes sent by the plugin
+    // (only felt while the trigger moves).
+    bool tick_pulse = false;
+    bool tick_recoil = true;
     // In the driver seat with the engine off: true = both triggers free,
     // false = as the game sets them.
     bool engine_off_free = true;
+    // The ground changes the knocks: loose or soft ground gives softer, slower
+    // knocks than tarmac, as tyres do on it.
+    bool surfaces = true;
+    // The car's own resistance in the pad's simple mode (0x01), which takes a
+    // force of 0..255 rather than 8 steps, so every car can differ: set by
+    // personalize() from the car's stats. start = where in the pull it begins
+    // (0..255), force = how hard (0..255).
+    bool rigid = false;
+    int t_start = 0, t_force = 40;
+    int b_start = 20, b_force = 90;
 };
+
+// What the tyres are on, by how a slide feels on it in a real car.
+enum class Surface : std::uint8_t {
+    Grip,   // tarmac, concrete, stone, metal, wood: sharp, hard tyre judder
+    Loose,  // gravel, dirt tracks, hard mud, packed sand: the car slides, a softer rumble
+    Soft,   // loose sand, deep mud, snow: the tyres plough, dull and slow
+    Grass,  // grass, moss: slippery and smooth, little judder
+    Ice,    // ice: almost none
+};
+
+// The game's material names as hashes (Jenkins one-at-a-time, case-insensitive).
+constexpr std::uint32_t joaat(const char* s)
+{
+    std::uint32_t h = 0;
+    for (; *s; ++s) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+        h += static_cast<std::uint8_t>(c);
+        h += h << 10;
+        h ^= h >> 6;
+    }
+    h += h << 3;
+    h ^= h >> 11;
+    h += h << 15;
+    return h;
+}
+
+// The surface of a ground material; anything not listed counts as grip.
+inline Surface surface_of(std::uint32_t material)
+{
+    struct M {
+        std::uint32_t hash;
+        Surface s;
+    };
+    static constexpr M kList[] = {
+        {joaat("GRAVEL_SMALL"), Surface::Loose}, {joaat("GRAVEL_LARGE"), Surface::Loose},
+        {joaat("GRAVEL_DEEP"), Surface::Loose}, {joaat("GRAVEL_TRAIN_TRACK"), Surface::Loose},
+        {joaat("DIRT_TRACK"), Surface::Loose}, {joaat("MUD_HARD"), Surface::Loose},
+        {joaat("SAND_COMPACT"), Surface::Loose}, {joaat("SAND_TRACK"), Surface::Loose},
+        {joaat("CLAY_HARD"), Surface::Loose}, {joaat("ROCK_MOSSY"), Surface::Loose},
+        {joaat("SAND_LOOSE"), Surface::Soft}, {joaat("SAND_WET"), Surface::Soft},
+        {joaat("SAND_DRY_DEEP"), Surface::Soft}, {joaat("SAND_WET_DEEP"), Surface::Soft},
+        {joaat("SAND_UNDERWATER"), Surface::Soft}, {joaat("MUD_SOFT"), Surface::Soft},
+        {joaat("MUD_DEEP"), Surface::Soft}, {joaat("MUD_POTHOLE"), Surface::Soft},
+        {joaat("MUD_UNDERWATER"), Surface::Soft}, {joaat("CLAY_SOFT"), Surface::Soft},
+        {joaat("MARSH"), Surface::Soft}, {joaat("MARSH_DEEP"), Surface::Soft},
+        {joaat("SOIL"), Surface::Soft}, {joaat("SNOW_LOOSE"), Surface::Soft},
+        {joaat("SNOW_COMPACT"), Surface::Soft}, {joaat("SNOW_DEEP"), Surface::Soft},
+        {joaat("SNOW_TARMAC"), Surface::Soft}, {joaat("LEAVES"), Surface::Soft},
+        {joaat("GRASS"), Surface::Grass}, {joaat("GRASS_SHORT"), Surface::Grass},
+        {joaat("GRASS_LONG"), Surface::Grass}, {joaat("HAY"), Surface::Grass},
+        {joaat("MOSS"), Surface::Grass},
+        {joaat("ICE"), Surface::Ice}, {joaat("ICE_TARMAC"), Surface::Ice},
+    };
+    for (const M& m : kList)
+        if (m.hash == material)
+            return m.s;
+    return Surface::Grip;
+}
+
+inline const char* surface_name(Surface s)
+{
+    switch (s) {
+    case Surface::Loose: return "loose";
+    case Surface::Soft: return "soft";
+    case Surface::Grass: return "grass";
+    case Surface::Ice: return "ice";
+    default: return "grip";
+    }
+}
 
 // What the game is doing, from the script tick.
 struct Inputs {
@@ -146,6 +232,7 @@ struct Inputs {
     std::uint8_t tick = 0;       // 0 = no ticks, 1..8 how hard to tick
     bool parked = false;         // in the driver seat with the engine off
     bool tick_on = true;         // kicks: in the push half of a kick
+    Surface surface = Surface::Grip;  // the ground under the car
 };
 
 // Per trigger: what larp last wanted, whether the pad holds ours, and what
@@ -171,6 +258,20 @@ inline bool is_resistance(const Effect& e)
     return e[0] == kModeFeedback;
 }
 
+// The pad's simple resistance: from `start` (0..255 of the pull) at `force` (0..255).
+inline Effect encode_rigid(int start, int force)
+{
+    Effect e{};
+    if (force <= 0)
+        return Effect{kModeOff};
+    e[0] = 0x01;
+    e[1] = static_cast<std::uint8_t>(start < 0 ? 0 : (start > 255 ? 255 : start));
+    e[2] = static_cast<std::uint8_t>(force > 255 ? 255 : force);
+    return e;
+}
+
+inline int scaled(int force, int percent) { return (force * percent + 50) / 100; }
+
 inline Effect throttle_effect(const Config& cfg, const State& st)
 {
     Effect e = (cfg.copy_brake && is_resistance(st.l2.larp)) ? st.l2.larp : encode_curve(cfg.curve);
@@ -193,8 +294,26 @@ inline Plan plan(const Config& cfg, const Inputs& in, const State& st)
         if (amp < 1) amp = 1;
         if (amp > 8) amp = 8;
         if (!cfg.tick_pulse) {
-            const Effect t = encode_ticks(static_cast<std::uint8_t>(amp),
-                                          static_cast<std::uint8_t>(cfg.tick_hz));
+            int hz = cfg.tick_hz;
+            if (cfg.tick_recoil) {
+                // The harder the slide, the harder and a little faster the knocks:
+                // half strength on a light skid, all of it on a full drift.
+                // a light skid ~40% of the car's strength and 80% of its rate, a full drift all of both
+                const float d = static_cast<float>(in.tick) / 8.0f;
+                amp = static_cast<int>(static_cast<float>(cfg.tick_strength) * (0.25f + 0.75f * d) + 0.5f);
+                hz = static_cast<int>(static_cast<float>(cfg.tick_hz) * (0.7f + 0.3f * d) + 0.5f);
+                if (cfg.surfaces) {
+                    // strength, knocks per second: off tarmac a slide judders less
+                    static constexpr int kSoften[5][2] = {{0, 0}, {-2, -3}, {-3, -4}, {-3, -2}, {-5, -5}};
+                    const int i = static_cast<int>(in.surface);
+                    amp += kSoften[i][0];
+                    hz += kSoften[i][1];
+                }
+                if (hz < 2) hz = 2;
+            }
+            if (amp < 1) amp = 1;
+            if (amp > 8) amp = 8;
+            const Effect t = encode_ticks(static_cast<std::uint8_t>(amp), static_cast<std::uint8_t>(hz), cfg.tick_from);
             p.r2_set = p.l2_set = true;
             p.r2 = p.l2 = t;
             return p;
@@ -213,6 +332,15 @@ inline Plan plan(const Config& cfg, const Inputs& in, const State& st)
             return p;
         }
         // Between kicks: the car's normal feel.
+    }
+    if (cfg.rigid) {
+        p.r2_set = true;
+        p.r2 = encode_rigid(cfg.t_start, scaled(cfg.t_force, cfg.strength));
+        if (cfg.brake_custom) {
+            p.l2_set = true;
+            p.l2 = encode_rigid(cfg.b_start, scaled(cfg.b_force, cfg.brake_strength));
+        }
+        return p;
     }
     p.r2_set = true;
     p.r2 = throttle_effect(cfg, st);
@@ -315,100 +443,134 @@ inline bool read_triggers(const std::uint8_t* r, std::size_t len, std::uint8_t& 
 // ---- Every car its own feel ----
 //
 // The vehicle type's settings are the starting point. Each car then gets
-// shaped by what the game knows about it: its weight, its top speed, and a
-// small twist of its own derived from its model (the same every time).
+// shaped by what the game knows about it: its weight, top speed, tyre grip and length.
 
 struct CarStats {
     std::uint64_t model = 0;     // 64-bit model hash
     float mass = 0;              // kg, 0 = unknown
     float top_speed = 0;         // m/s, 0 = unknown
+    float traction = 0;          // the game's tyre grip, 0 = unknown
+    float length = 0;            // m, 0 = unknown
 };
 
-// Moves a curve's resistance `by` zones later (+) or earlier (-), keeping
-// the strongest end zone so a curve never loses its finish.
-inline Curve shift_curve(const Curve& c, int by)
+// Moves a curve `by` zones later (+) or earlier (-), any fraction of a zone,
+// and multiplies its resistance by `gain`: a car's own stats move and scale its
+// type's curve smoothly, so cars only a little apart come out a little apart.
+inline Curve reshape(const Curve& c, float by, float gain)
 {
-    if (by == 0)
-        return c;
     Curve out{};
+    float carry = 0.0f;    // rounding left over, passed to the next zone, so a
+                           // tenth of a level still shows somewhere in the pull
+    std::uint8_t tail = 0; // the strongest zone pushed past the end stays as the finish
+    for (int i = 0; i < 10; ++i)
+        if (static_cast<float>(i) > 9.0f - by && c[i] > tail)
+            tail = c[i];
     for (int i = 0; i < 10; ++i) {
-        int from = i - by;
-        if (from < 0)
-            out[i] = 0;
-        else if (from > 9)
-            out[i] = c[9];
-        else
-            out[i] = c[from];
-    }
-    if (by > 0) {
-        std::uint8_t end = 0;
-        for (int i = 10 - by; i < 10; ++i)
-            if (c[i] > end) end = c[i];
-        if (out[9] < end) out[9] = end;
+        const float x = static_cast<float>(i) - by;
+        float v;
+        if (x <= 0.0f) {
+            v = x < -0.999f ? 0.0f : static_cast<float>(c[0]) * (1.0f + x);
+        } else if (x >= 9.0f) {
+            v = c[9];
+        } else {
+            const int a = static_cast<int>(x);
+            const float f = x - static_cast<float>(a);
+            v = static_cast<float>(c[a]) * (1.0f - f) + static_cast<float>(c[a + 1]) * f;
+        }
+        if (i == 9 && v < tail)
+            v = tail;
+        v *= gain;
+        int q = 0;
+        if (v > 0.0f) {
+            const float want = v + carry;
+            q = static_cast<int>(want + 0.5f);
+            if (q < 1) q = 1;          // a trace of resistance stays a trace
+            if (q > 8) q = 8;
+            carry = want - static_cast<float>(q);
+        }
+        out[i] = static_cast<std::uint8_t>(q > 8 ? 8 : q);
     }
     return out;
 }
 
-// Adds `d` to zone `z` when that zone has resistance (stays 1..8).
-inline void nudge(Curve& c, int z, int d)
-{
-    if (c[z] == 0)
-        return;
-    int v = c[z] + d;
-    c[z] = static_cast<std::uint8_t>(v < 1 ? 1 : (v > 8 ? 8 : v));
-}
-
-// A well-mixed 64-bit value from the model hash (splitmix64).
-inline std::uint64_t mix(std::uint64_t x)
-{
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
-
 inline float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
+// log2 without <cmath>, good to a few percent: enough for weights.
+inline float log2_rough(float v)
+{
+    if (!(v > 0.0f)) return 0.0f;
+    float d = 0.0f;
+    while (v >= 2.0f) { v *= 0.5f; d += 1.0f; }
+    while (v < 1.0f) { v *= 2.0f; d -= 1.0f; }
+    return d + (v - 1.0f) * (1.3466f - 0.3466f * v); // fits log2 on [1, 2)
+}
+
+inline int round_int(float v) { return static_cast<int>(v < 0 ? v - 0.5f : v + 0.5f); }
+
+// Every number here comes from the car's stats, nothing random: two cars with
+// the same stats feel the same, and any difference in weight, speed, grip or
+// size moves the feel by as much.
 inline Config personalize(Config c, const CarStats& s)
 {
-    // 0 = light (a bike, ~250 kg) .. 1 = heavy (a truck, ~5000 kg); cars ~0.3..0.6.
-    float heavy = 0.45f;
-    if (s.mass > 1.0f) {
-        // log scale without <cmath>: count doublings from 250 kg.
-        float m = s.mass / 250.0f, d = 0;
-        while (m >= 2.0f) { m *= 0.5f; d += 1.0f; }
-        d += m - 1.0f;                       // rough fractional doubling
-        heavy = clamp01(d / 4.3f);           // 250 kg -> 0, ~5000 kg -> 1
-    }
-    // 0 = slow (~25 m/s) .. 1 = very fast (~75 m/s).
+    // 0 = light (900 kg: small cars, bikes) .. 1 = heavy (2600 kg: big vans, trucks), log scale,
+    // spread over the weights road cars really have, so 1300 kg (~0.35) and 1700 kg (~0.6)
+    // are clearly apart.
+    const float heavy = s.mass > 1.0f ? clamp01(log2_rough(s.mass / 900.0f) / 1.53f) : 0.45f;
+    // 0 = slow (~90 km/h) .. 1 = very fast (~270 km/h).
     const float fast = s.top_speed > 1.0f ? clamp01((s.top_speed - 25.0f) / 50.0f) : 0.5f;
+    // 0 = little grip .. 1 = a lot (the game's tyre traction).
+    const float grip = s.traction > 0.05f ? clamp01((s.traction - 1.0f) / 2.0f) : 0.5f;
+    // 0 = short (3.5 m) .. 1 = long (8 m).
+    const float big = s.length > 0.5f ? clamp01((s.length - 3.5f) / 4.5f) : 0.35f;
 
-    const std::uint64_t r = mix(s.model);
-    auto pick = [&](int shift, int n) { return static_cast<int>((r >> shift) % static_cast<std::uint64_t>(n)); };
+    // The type's curves give only the shape; how hard they get is the car's own:
+    // the strongest zone ends up at `peak` (1..8), times the ini's strength.
+    auto top = [](const Curve& k) { int m = 0; for (auto v : k) if (v > m) m = v; return m < 1 ? 1 : m; };
 
-    // Throttle: heavier cars push back harder; faster cars build later.
-    c.strength = c.strength * (85 + static_cast<int>(heavy * 35.0f)) / 100;
-    int t_shift = (fast > 0.7f ? 1 : 0) - (fast < 0.2f ? 1 : 0) + (pick(0, 3) - 1);
-    if (t_shift > 1) t_shift = 1;
-    if (t_shift < -1) t_shift = -1;
-    c.curve = shift_curve(c.curve, t_shift);
-    nudge(c.curve, 3 + pick(4, 5), pick(8, 2) ? 1 : -1);
-    nudge(c.curve, 5 + pick(12, 5), pick(16, 2) ? 1 : -1);
+    // Throttle: a heavier, bigger car pushes back harder; a faster car has a
+    // long pedal that builds late. Light car ~3, heavy van ~8.
+    const float t_peak = 1.8f + 6.0f * heavy + 1.0f * big - 0.6f * fast;
+    const float t_by = 1.6f * (fast - 0.5f) + 0.8f * (heavy - 0.5f);
+    c.curve = reshape(c.curve, t_by, t_peak / static_cast<float>(top(c.curve)));
 
-    // Brake: heavier cars bite later and harder; faster cars bite earlier.
-    c.brake_strength = c.brake_strength * (90 + static_cast<int>(heavy * 30.0f)) / 100;
-    int b_shift = (heavy > 0.7f ? 1 : 0) - (fast > 0.65f ? 1 : 0) + (pick(20, 4) == 0 ? 1 : 0);
-    if (b_shift > 1) b_shift = 1;
-    if (b_shift < -1) b_shift = -1;
-    c.brake_curve = shift_curve(c.brake_curve, b_shift);
-    nudge(c.brake_curve, 2 + pick(24, 6), pick(28, 2) ? 1 : -1);
+    // Brake: weight needs more force and bites later; grippy tyres and fast
+    // cars (bigger brakes) bite earlier and firmer. Light car ~4, heavy ~8.
+    const float b_peak = 2.6f + 4.5f * heavy + 1.0f * grip + 0.8f * fast;
+    const float b_by = 1.5f * (heavy - 0.5f) - 1.0f * (grip - 0.5f) - 0.8f * (fast - 0.5f);
+    c.brake_curve = reshape(c.brake_curve, b_by, b_peak / static_cast<float>(top(c.brake_curve)));
 
-    // Ticks: heavier cars kick slower and harder, like a heavier rifle; each
-    // model fires at its own rate.
-    c.tick_hz += pick(32, 5) - 2 - static_cast<int>(heavy * 3.0f);
-    if (c.tick_hz < 5) c.tick_hz = 5;
+    // The pad's simple mode, which the controller follows (force 0..255): every
+    // kilogram, km/h and centimetre moves it. A small car ~3, normal cars
+    // ~10..50, a big van ~200.
+    c.rigid = true;
+    // Force by ratios: how hard a pedal feels goes by how many times harder it
+    // is, so each stat multiplies it. Normal cars ~10..50, vans and trucks 150+.
+    auto times2 = [](float x) { // 2^x without <cmath>
+        float r = 1.0f;
+        while (x >= 1.0f) { r *= 2.0f; x -= 1.0f; }
+        while (x < 0.0f) { r *= 0.5f; x += 1.0f; }
+        return r * (1.0f + x * (0.6931f + x * (0.2402f + x * 0.0666f)));
+    };
+    // The same weight scale, but not stopping at 2600 kg (a 4500 kg bus ~1.5, a
+    // 9000 kg truck ~2.2), so the big ones differ too.
+    const float mass_x = s.mass > 1.0f ? log2_rough((s.mass < 900.0f ? 900.0f : s.mass) / 900.0f) / 1.53f : 0.45f;
+    // Above 120 the pad gets close to its limit: the rest is eased in, so a bus
+    // is still harder than a van and a truck harder than a bus.
+    auto ease = [](float f) { return f <= 120.0f ? f : 255.0f - 135.0f * 120.0f / f; };
+    c.t_force = round_int(ease(times2(2.4f + 5.2f * mass_x + 1.2f * (big - 0.35f) - 2.0f * (fast - 0.5f))));
+    c.t_start = round_int(10.0f + 50.0f * fast - 15.0f * heavy);                 // fast cars: free travel first
+    c.b_force = round_int(ease(times2(3.4f + 4.9f * mass_x + 1.0f * (grip - 0.5f) + 1.0f * (fast - 0.5f))));
+    c.b_start = round_int(15.0f + 40.0f * heavy - 20.0f * grip - 10.0f * fast); // the bite point
+    auto cl = [](int& v, int lo, int hi) { v = v < lo ? lo : (v > hi ? hi : v); };
+    cl(c.t_force, 1, 255); cl(c.t_start, 0, 200); cl(c.b_force, 1, 255); cl(c.b_start, 0, 200);
+
+    // Knocks on a full drift: heavier cars knock slower and harder; grippy
+    // tyres let go with a sharper, quicker judder. From the ini's 10 a second
+    // and strength 8: light car ~14/s x4, heavy ~6/s x8.
+    c.tick_hz = round_int(static_cast<float>(c.tick_hz) * (1.45f - 0.85f * heavy + 0.2f * (grip - 0.5f)));
+    if (c.tick_hz < 4) c.tick_hz = 4;
     if (c.tick_hz > 20) c.tick_hz = 20;
-    c.tick_strength += (heavy > 0.65f ? 1 : 0) - (heavy < 0.15f ? 1 : 0);
+    c.tick_strength = round_int(static_cast<float>(c.tick_strength) * (0.5f + 0.5f * heavy + 0.1f * (grip - 0.5f)));
     if (c.tick_strength < 1) c.tick_strength = 1;
     if (c.tick_strength > 8) c.tick_strength = 8;
     return c;

@@ -1,4 +1,4 @@
-// Kickback: a VISE plugin for larp that sets the DualSense's adaptive
+﻿// Kickback: a VISE plugin for larp that sets the DualSense's adaptive
 // triggers in vehicles: R2 and L2 get a resistance per vehicle type (instead
 // of larp's PS5 "notch" on R2: free pull, one bump at 70%), and both triggers
 // tick like a gun on full auto when the tyres skid or the engine revs high.
@@ -37,7 +37,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.5.3";
+constexpr const char* kVersion = "1.7.0";
 
 using WriteFileFn = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 
@@ -89,7 +89,8 @@ constexpr const wchar_t* kClassNames[kClasses] = {
 
 tf::Config g_class[kClasses];
 bool g_on = true;                    // the toggle key's state
-std::wstring g_ini;                  // Kickback.ini's path
+std::wstring g_ini;                  // Kickback.ini's path (shipped, replaced on update)
+std::wstring g_user_ini;             // Kickback.user.ini's (the player's own changes, read last)
 
 // The car being driven: its model, class and the settings made for it.
 struct Car {
@@ -103,6 +104,7 @@ tf::Config g_car_cfg{};              // type settings + the car's own feel + its
 struct CarSection {
     std::uint64_t model;
     std::wstring section;
+    std::wstring file;   // the ini it is in
 };
 std::vector<CarSection> g_car_sections;
 
@@ -422,7 +424,7 @@ void read_section(const std::wstring& ini, const wchar_t* sec, tf::Config& c)
     if (has(L"curve"))
         read_curve(s, c.curve);
     if (has(L"brake_style"))
-        c.brake_custom = _wcsicmp(s, L"curve") == 0;
+        c.brake_custom = _wcsicmp(s, L"game") != 0;
     if (has(L"brake_strength"))
         c.brake_strength = clamp(_wtoi(s), 10, 200);
     if (has(L"brake_curve"))
@@ -433,8 +435,14 @@ void read_section(const std::wstring& ini, const wchar_t* sec, tf::Config& c)
         c.tick_hz = clamp(_wtoi(s), 1, 40);
     if (has(L"tick_strength"))
         c.tick_strength = clamp(_wtoi(s), 1, 8);
-    if (has(L"tick_style"))
-        c.tick_pulse = _wcsicmp(s, L"buzz") != 0;
+    if (has(L"tick_from"))
+        c.tick_from = clamp(_wtoi(s), 0, 9);
+    if (has(L"surfaces"))
+        c.surfaces = _wtoi(s) != 0;
+    if (has(L"tick_feel")) {
+        c.tick_pulse = _wcsicmp(s, L"kick") == 0;
+        c.tick_recoil = _wcsicmp(s, L"recoil") == 0;
+    }
     if (has(L"engine_off"))
         c.engine_off_free = _wcsicmp(s, L"game") != 0;
 }
@@ -448,7 +456,7 @@ tf::Config make_car_config(int cls, const tf::CarStats& stats, bool& custom)
     custom = false;
     for (const auto& s : g_car_sections) {
         if (s.model == stats.model) {
-            read_section(g_ini, s.section.c_str(), c);
+            read_section(s.file, s.section.c_str(), c);
             custom = true;
         }
     }
@@ -470,11 +478,10 @@ void apply_car()
 
 // Finds the [car:...] sections: a model name (as the game spells the model,
 // e.g. car:tempesta) or its hash as vise.log shows it (car:0x1234ABCD...).
-void load_car_sections()
+void load_car_sections_of(const std::wstring& file)
 {
-    g_car_sections.clear();
     std::vector<wchar_t> names(64 * 1024);
-    DWORD n = GetPrivateProfileSectionNamesW(names.data(), static_cast<DWORD>(names.size()), g_ini.c_str());
+    DWORD n = GetPrivateProfileSectionNamesW(names.data(), static_cast<DWORD>(names.size()), file.c_str());
     for (const wchar_t* p = names.data(); p < names.data() + n && *p; p += wcslen(p) + 1) {
         if (_wcsnicmp(p, L"car:", 4) != 0)
             continue;
@@ -489,8 +496,15 @@ void load_car_sections()
             model = vise::game::model_hash64(narrow);
         }
         if (model)
-            g_car_sections.push_back({model, p});
+            g_car_sections.push_back({model, p, file});
     }
+}
+
+void load_car_sections()
+{
+    g_car_sections.clear();
+    load_car_sections_of(g_ini);
+    load_car_sections_of(g_user_ini);   // after: its sections apply last
 }
 
 // Kickback.ini next to this plugin.
@@ -504,16 +518,22 @@ void load_config()
     std::wstring ini(path, n);
     ini = ini.substr(0, ini.find_last_of(L"\\/") + 1) + L"Kickback.ini";
     g_ini = ini;
+    g_user_ini = ini.substr(0, ini.size() - 4) + L".user.ini";
     load_car_sections();
 
     // [Kickback] is the default; each vehicle type's section changes only
     // the keys it lists.
     tf::Config base{};
+    // Kickback.user.ini is read after Kickback.ini, section by section, so the
+    // player's own keys win and updates can replace Kickback.ini.
     read_section(ini, L"Kickback", base);
+    read_section(g_user_ini, L"Kickback", base);
     for (int i = 0; i < kClasses; ++i) {
         g_class[i] = base;
-        if (kClassNames[i])
+        if (kClassNames[i]) {
             read_section(ini, kClassNames[i], g_class[i]);
+            read_section(g_user_ini, kClassNames[i], g_class[i]);
+        }
     }
     g_on = base.enabled;
     g_cfg = base;
@@ -521,6 +541,9 @@ void load_config()
 
     wchar_t s[128];
     GetPrivateProfileStringW(L"Kickback", L"toggle_key", L"0", s, 128, ini.c_str());
+    wchar_t mine[128];
+    if (GetPrivateProfileStringW(L"Kickback", L"toggle_key", L"", mine, 128, g_user_ini.c_str()) > 0)
+        wcscpy(s, mine);
     g_toggle_key = 0;
     g_toggle_key2 = 0;
     if (s[0] >= L'0' && s[0] <= L'9' && !s[1]) {
@@ -533,6 +556,47 @@ void load_config()
         int f = _wtoi(s + 1);
         g_toggle_key = (f >= 1 && f <= 24) ? VK_F1 + f - 1 : 0;
     } // "off" or anything else: no key
+}
+
+// The ground under the car, read a few times a second (script thread only).
+tf::Surface g_surface = tf::Surface::Grip;
+
+void read_ground(const vise::game::NativeInvoker& inv, vise::Vec3 at)
+{
+    static ULONGLONG last = 0;
+    static int flags_pick = -1;         // which include flags find ground; -1 = not known yet
+    static std::uint32_t seen[48] = {}; // materials already logged
+    static int seen_n = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - last < 150 || !vise::game::is_finite(at))
+        return;
+    last = now;
+    static constexpr std::uint32_t kInclude[2] = {0u, 0xFFFFFF7Fu};
+    vise::Vec3 probe = at;
+    probe.z += 0.5f;
+    for (int k = flags_pick < 0 ? 0 : flags_pick; k < 2; ++k) {
+        float z = 0.0f;
+        std::uint32_t material = 0, out_flags = 0;
+        const auto ok = inv.try_call<bool>(vise::natives::MISC::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD, probe,
+                                           kInclude[k], 0u, &z, &material, &out_flags);
+        if (ok.has_value() && *ok && material != 0) {
+            if (flags_pick != k) {
+                flags_pick = k;
+                log(VISE_LOG_INFO, "Kickback: ground materials found (include flags 0x%08X)", kInclude[k]);
+            }
+            g_surface = tf::surface_of(material);
+            bool known = false;
+            for (int i = 0; i < seen_n; ++i)
+                known = known || seen[i] == material;
+            if (!known && seen_n < 48) {
+                seen[seen_n++] = material;
+                log(VISE_LOG_INFO, "Kickback: ground material 0x%08X = %s", material, tf::surface_name(g_surface));
+            }
+            return;
+        }
+        if (flags_pick >= 0)
+            break; // the known flags found nothing here (water, air): keep the last surface
+    }
 }
 
 void VISE_CALL on_tick(void*, double)
@@ -588,6 +652,8 @@ void VISE_CALL on_tick(void*, double)
                     }
                     ti.burnout = inv.call<bool>(vise::natives::VEHICLE::IS_VEHICLE_IN_BURNOUT, veh.handle());
                     ti.throttle = static_cast<float>(g_throttle.load()) / 255.0f;
+                    if (engine)
+                        read_ground(inv, veh.coords());
                 }
             }
         }
@@ -604,17 +670,27 @@ void VISE_CALL on_tick(void*, double)
                 stats.top_speed = inv.call<float>(vise::natives::VEHICLE::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh_handle);
                 if (!(stats.mass > 0 && stats.mass < 1e6f)) stats.mass = 0;
                 if (!(stats.top_speed > 0 && stats.top_speed < 500)) stats.top_speed = 0;
+                const auto trac = inv.try_call<float>(vise::natives::VEHICLE::_GET_VEHICLE_WHEEL_TRACTION, veh_handle);
+                if (trac.has_value() && *trac > 0.05f && *trac < 20.0f) stats.traction = *trac;
+                {
+                    float lo[4] = {}, hi[4] = {}; // the game writes padded vectors
+                    if (inv.invoke_void(vise::natives::MISC::GET_MODEL_DIMENSIONS, model,
+                                           reinterpret_cast<std::uint64_t>(lo), reinterpret_cast<std::uint64_t>(hi))) {
+                        const float len = hi[1] - lo[1];
+                        if (len > 0.5f && len < 40.0f) stats.length = len;
+                    }
+                }
                 bool custom = false;
                 g_car_cfg = make_car_config(cls, stats, custom);
                 const wchar_t* wname = cls < kClasses ? kClassNames[cls] : nullptr;
                 log(VISE_LOG_INFO,
-                    "Kickback: car 0x%016llX (%ls, %.0f kg, top %.0f km/h)%s | throttle %d%% %s, "
-                    "brake %d%% %s, ticks %d Hz x%d",
+                    "Kickback: car 0x%016llX (%ls, %.0f kg, top %.0f km/h, grip %.2f, %.1f m)%s | throttle force %d from %d (%d%%), "
+                    "brake force %d from %d (%d%%), ticks %d Hz x%d",
                     static_cast<unsigned long long>(model), wname ? wname : L"other",
                     static_cast<double>(stats.mass), static_cast<double>(stats.top_speed * 3.6f),
-                    custom ? " [car section]" : "", g_car_cfg.strength,
-                    g_car_cfg.copy_brake ? "game brake" : "curve", g_car_cfg.brake_strength,
-                    g_car_cfg.brake_custom ? "curve" : "game", g_car_cfg.tick_hz, g_car_cfg.tick_strength);
+                    static_cast<double>(stats.traction), static_cast<double>(stats.length),
+                    custom ? " [car section]" : "", g_car_cfg.t_force, g_car_cfg.t_start, g_car_cfg.strength,
+                    g_car_cfg.b_force, g_car_cfg.b_start, g_car_cfg.brake_strength, g_car_cfg.tick_hz, g_car_cfg.tick_strength);
             }
             apply_car();
             kick = cls >= 0;
@@ -640,8 +716,10 @@ void VISE_CALL on_tick(void*, double)
         }
         in.tick = level;
         in.parked = seated && !engine;
+        in.surface = g_surface;
         AcquireSRWLockExclusive(&g_lock);
-        if (g_in.driving != in.driving || g_in.tick != in.tick || g_in.parked != in.parked) {
+        if (g_in.driving != in.driving || g_in.tick != in.tick || g_in.parked != in.parked ||
+            g_in.surface != in.surface) {
             const bool starting = g_in.tick == 0 && in.tick > 0;
             in.tick_on = starting ? true : g_in.tick_on;
             g_in = in;
