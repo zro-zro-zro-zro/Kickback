@@ -1,5 +1,7 @@
 # ThrottleFeel
 
+![ThrottleFeel](docs/cover.png)
+
 A VISE plugin for larp that sets the DualSense's adaptive triggers while you drive.
 
 larp gives R2 the notch from the PS5 version: the trigger pulls freely, has one bump at 70%, then pulls freely again. With ThrottleFeel, while you drive with the engine running:
