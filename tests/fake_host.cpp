@@ -1,4 +1,4 @@
-// Loads ThrottleFeel.asi the way VISE does, with a stand-in host table, and
+// Loads Kickback.asi the way VISE does, with a stand-in host table, and
 // checks: init succeeds, WriteFile is hooked, ordinary writes pass through
 // unchanged, a tick without natives is harmless, shutdown restores WriteFile.
 #include <vise.h>
@@ -34,7 +34,7 @@ static vise_status_t VISE_CALL h_resolve(void*, vise_str_view_t, uint64_t*) { re
 
 int main(int argc, char** argv)
 {
-    HMODULE m = LoadLibraryA(argc > 1 ? argv[1] : "ThrottleFeel.asi");
+    HMODULE m = LoadLibraryA(argc > 1 ? argv[1] : "Kickback.asi");
     CHECK(m != nullptr);
     if (!m) return 1;
     auto init = (vise_status_t(*)(const vise_host_api_v1*, vise_plugin_info_v1*))GetProcAddress(m, "vise_plugin_init");

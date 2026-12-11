@@ -1,4 +1,4 @@
-// ThrottleFeel: the report logic, kept free of Windows calls so it can be tested.
+// Kickback: the report logic, kept free of Windows calls so it can be tested.
 //
 // larp writes DualSense output reports itself (USB 0x02, Bluetooth 0x31 with a
 // CRC). Byte `common` is valid_flag0: 0x04 means the R2 effect in the report is

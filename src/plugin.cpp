@@ -1,4 +1,4 @@
-// ThrottleFeel: a VISE plugin for larp that sets the DualSense's adaptive
+// Kickback: a VISE plugin for larp that sets the DualSense's adaptive
 // triggers in vehicles: R2 and L2 get a resistance per vehicle type (instead
 // of larp's PS5 "notch" on R2: free pull, one bump at 70%), and both triggers
 // tick like a gun on full auto when the tyres skid or the engine revs high.
@@ -79,7 +79,7 @@ HANDLE g_reader = nullptr;
 std::atomic<bool> g_quit{false};
 
 // GTA VI's vehicle classes (GET_VEHICLE_CLASS, 0..29), by their ini section.
-// 24..28 have no known name; they use [ThrottleFeel].
+// 24..28 have no known name; they use [Kickback].
 constexpr int kClasses = 30;
 constexpr const wchar_t* kClassNames[kClasses] = {
     L"compact", L"sedan", L"suv", L"coupe", L"muscle", L"sports_classic", L"sports", L"super",
@@ -89,7 +89,7 @@ constexpr const wchar_t* kClassNames[kClasses] = {
 
 tf::Config g_class[kClasses];
 bool g_on = true;                    // the toggle key's state
-std::wstring g_ini;                  // ThrottleFeel.ini's path
+std::wstring g_ini;                  // Kickback.ini's path
 
 // The car being driven: its model, class and the settings made for it.
 struct Car {
@@ -145,7 +145,7 @@ bool is_dualsense(HANDLE h)
         g_known.clear();
     g_known.push_back(h);
     ReleaseSRWLockExclusive(&g_known_lock);
-    log(VISE_LOG_INFO, "ThrottleFeel: found larp's DualSense output");
+    log(VISE_LOG_INFO, "Kickback: found larp's DualSense output");
     return true;
 }
 
@@ -279,7 +279,7 @@ DWORD WINAPI reader(void*)
                 Sleep(100);
             continue;
         }
-        log(VISE_LOG_INFO, "ThrottleFeel: reading the DualSense's triggers");
+        log(VISE_LOG_INFO, "Kickback: reading the DualSense's triggers");
         while (!g_quit.load()) {
             OVERLAPPED ov{};
             ResetEvent(ev);
@@ -493,7 +493,7 @@ void load_car_sections()
     }
 }
 
-// ThrottleFeel.ini next to this plugin.
+// Kickback.ini next to this plugin.
 void load_config()
 {
     wchar_t path[MAX_PATH];
@@ -502,14 +502,14 @@ void load_config()
                        reinterpret_cast<LPCWSTR>(&load_config), &self);
     DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
     std::wstring ini(path, n);
-    ini = ini.substr(0, ini.find_last_of(L"\\/") + 1) + L"ThrottleFeel.ini";
+    ini = ini.substr(0, ini.find_last_of(L"\\/") + 1) + L"Kickback.ini";
     g_ini = ini;
     load_car_sections();
 
-    // [ThrottleFeel] is the default; each vehicle type's section changes only
+    // [Kickback] is the default; each vehicle type's section changes only
     // the keys it lists.
     tf::Config base{};
-    read_section(ini, L"ThrottleFeel", base);
+    read_section(ini, L"Kickback", base);
     for (int i = 0; i < kClasses; ++i) {
         g_class[i] = base;
         if (kClassNames[i])
@@ -520,7 +520,7 @@ void load_config()
     g_cfg.enabled = false; // nothing until a driven vehicle's class is known
 
     wchar_t s[128];
-    GetPrivateProfileStringW(L"ThrottleFeel", L"toggle_key", L"0", s, 128, ini.c_str());
+    GetPrivateProfileStringW(L"Kickback", L"toggle_key", L"0", s, 128, ini.c_str());
     g_toggle_key = 0;
     g_toggle_key2 = 0;
     if (s[0] >= L'0' && s[0] <= L'9' && !s[1]) {
@@ -548,7 +548,7 @@ void VISE_CALL on_tick(void*, double)
             if (down && !g_toggle_down.exchange(true)) {
                 g_on = !g_on;
                 apply_car();
-                log(VISE_LOG_INFO, "ThrottleFeel: %s", g_on ? "on" : "off (larp's own triggers)");
+                log(VISE_LOG_INFO, "Kickback: %s", g_on ? "on" : "off (larp's own triggers)");
                 SetEvent(g_kick);
             } else if (!down) {
                 g_toggle_down = false;
@@ -608,7 +608,7 @@ void VISE_CALL on_tick(void*, double)
                 g_car_cfg = make_car_config(cls, stats, custom);
                 const wchar_t* wname = cls < kClasses ? kClassNames[cls] : nullptr;
                 log(VISE_LOG_INFO,
-                    "ThrottleFeel: car 0x%016llX (%ls, %.0f kg, top %.0f km/h)%s | throttle %d%% %s, "
+                    "Kickback: car 0x%016llX (%ls, %.0f kg, top %.0f km/h)%s | throttle %d%% %s, "
                     "brake %d%% %s, ticks %d Hz x%d",
                     static_cast<unsigned long long>(model), wname ? wname : L"other",
                     static_cast<double>(stats.mass), static_cast<double>(stats.top_speed * 3.6f),
@@ -663,7 +663,7 @@ void VISE_CALL on_tick(void*, double)
             if (cls >= 0)
                 std::snprintf(name, sizeof name, "%ls (%d)", wname ? wname : L"class", cls);
             log(VISE_LOG_INFO,
-                "ThrottleFeel: vehicle=%d driver seat=%d engine=%d type=%s mod=%s ticks=%d | "
+                "Kickback: vehicle=%d driver seat=%d engine=%d type=%s mod=%s ticks=%d | "
                 "L2 effect 0x%02X, R2 effect 0x%02X",
                 in_vehicle, seated, engine, name, g_on ? "on" : "off", in.tick, (state >> 8) & 0xFF,
                 (state >> 16) & 0xFF);
@@ -696,7 +696,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
             return VISE_ERR_ALREADY_REGISTERED;
         if (!api.has_capability("script_tick"))
             return VISE_ERR_NOT_SUPPORTED;
-        if (const auto status = vise::fill_info(info, "ThrottleFeel", kVersion, "zro"); status != VISE_OK)
+        if (const auto status = vise::fill_info(info, "Kickback", kVersion, "zro"); status != VISE_OK)
             return status;
 
         g_host = api;
@@ -704,7 +704,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 
         const int hooks = install_hook();
         if (hooks == 0) {
-            log(VISE_LOG_WARN, "ThrottleFeel: larp's WriteFile import not found, nothing to do (not running under larp?)");
+            log(VISE_LOG_WARN, "Kickback: larp's WriteFile import not found, nothing to do (not running under larp?)");
             g_host = vise::Host{nullptr};
             return VISE_ERR_NOT_SUPPORTED;
         }
@@ -722,7 +722,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
             return status;
         }
         g_tick = handle;
-        log(VISE_LOG_INFO, "ThrottleFeel %s: hooked %d WriteFile import(s); toggle key %s", kVersion, hooks,
+        log(VISE_LOG_INFO, "Kickback %s: hooked %d WriteFile import(s); toggle key %s", kVersion, hooks,
             g_toggle_key ? "on" : "off");
         return VISE_OK;
     } catch (...) {
