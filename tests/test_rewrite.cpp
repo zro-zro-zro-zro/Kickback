@@ -339,6 +339,38 @@ int main()
         CHECK(u.strength >= 10 && u.tick_hz >= 4);
     }
 
+
+    // A real brake: light in the free travel, then rising ever faster to the
+    // car's full force at the floor; ABS pulses when braking hard in a slide.
+    {
+        Config b;
+        b.rigid = true;
+        b.brake_custom = true;
+        b.b_force = 80;
+        b.b_start = 30;
+        Inputs in;
+        in.driving = true;
+        State st;
+        int last = 0, step_lo = 0, step_hi = 0;
+        for (int pos = 0; pos <= 255; pos += 15) {
+            in.brake_pos = static_cast<std::uint8_t>(pos);
+            const Plan p = plan(b, in, st);
+            CHECK(p.l2_set && p.l2[0] == 0x01);
+            const int f = p.l2[2];
+            CHECK(f >= last);
+            if (pos == 105) step_lo = f - last;
+            if (pos == 240) step_hi = f - last;
+            last = f;
+        }
+        CHECK(last >= 75 && last <= 80);   // full force at the floor
+        CHECK(step_hi > step_lo);          // steeper near the end
+        in.brake_pos = 0;
+        CHECK(plan(b, in, st).l2[2] <= 6); // only the return spring at rest
+        in.brake_pos = 200;
+        in.tick = 8;
+        CHECK(plan(b, in, st).l2[0] == kModeVibration && plan(b, in, st).l2[9] == 15);
+    }
+
     std::printf(failures ? "%d failure(s)\n" : "all tests passed\n", failures);
     return failures ? 1 : 0;
 }

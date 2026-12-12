@@ -17,6 +17,7 @@ namespace {
 
 HANDLE g_pad = INVALID_HANDLE_VALUE;
 USHORT g_len = 0;
+USHORT g_in_len = 0;
 
 bool open_pad()
 {
@@ -52,6 +53,7 @@ bool open_pad()
             if (caps.OutputReportByteLength >= 48) {
                 g_pad = h;
                 g_len = caps.OutputReportByteLength;
+                g_in_len = caps.InputReportByteLength;
                 continue;
             }
         }
@@ -149,6 +151,7 @@ struct Sample {
     const char* name;
     Effect effect;
     int kick_hz;   // >0: the program pushes and lets go itself, this many times a second
+    int brake_full = 0, brake_bite = 0; // >0: a live real brake on L2 with this full force
 };
 
 } // namespace
@@ -163,20 +166,18 @@ int main()
     }
     const Sample samples[10] = {
         {"off", Effect{kModeOff}, 0},
-        {"old type: light (force 30) from the top", rigid(0, 30), 0},
-        {"old type: medium (force 110) from the top", rigid(0, 110), 0},
-        {"old type: hardest (force 255) from the top", rigid(0, 255), 0},
-        {"old type: hardest, only from halfway", rigid(128, 255), 0},
-        {"old section type: a block in the middle of the pull", section(70, 170, 255), 0},
-        {"current type: strength 1 (for comparison)", encode_curve(Curve{1,1,1,1,1,1,1,1,1,1}), 0},
-        {"current type: strength 8 (for comparison)", encode_curve(Curve{8,8,8,8,8,8,8,8,8,8}), 0},
-        {"knocks (should clearly be felt, to check the app works)", recoil(10, 8, 4), 0},
+        {"pickup: the brake NOW (one flat force 68)", rigid(23, 68), 0},
+        {"pickup: REAL brake (free travel, then builds up to 68)", Effect{kModeOff}, 0, 68, 26},
+        {"big sedan: REAL brake (up to 80)", Effect{kModeOff}, 0, 80, 36},
+        {"bus: REAL brake (long free travel, up to 75)", Effect{kModeOff}, 0, 75, 52},
+        {"ABS: what L2 does when you brake hard in a slide", encode_ticks(8, 15, 0), 0},
     };
 
     std::printf("Kickback trigger lab - %s\n\n", g_len >= 78 ? "Bluetooth" : "USB");
     std::printf("Hold or squeeze L2 and R2 while a sample plays.\n\n");
     for (int i = 1; i <= 9; ++i)
-        std::printf("  %d  %s\n", i, samples[i].name);
+        if (samples[i].name)
+            std::printf("  %d  %s\n", i, samples[i].name);
     std::printf("  0  off\n  Q  quit\n\n");
 
     int cur = 0;
@@ -195,6 +196,28 @@ int main()
             }
         }
         const Sample& s = samples[cur];
+        if (s.brake_full > 0) {
+            // Live: read L2 and set the force for where it is, as Kickback does.
+            std::vector<std::uint8_t> in(g_in_len ? g_in_len : 78);
+            DWORD got = 0;
+            std::uint8_t l2 = 0, r2 = 0;
+            if (ReadFile(g_pad, in.data(), static_cast<DWORD>(in.size()), &got, nullptr) && read_triggers(in.data(), got, l2, r2)) {
+                static int last = -1;
+                Config c;
+                c.rigid = true;
+                c.brake_custom = true;
+                c.b_force = s.brake_full;
+                c.b_start = s.brake_bite;
+                Inputs i;
+                i.brake_pos = static_cast<std::uint8_t>(l2 / 6 * 6);
+                const Effect e = real_brake(c, i);
+                if (e[2] != last) {
+                    last = e[2];
+                    send(e);
+                }
+            }
+            continue;
+        }
         if (s.kick_hz > 0) {
             push = !push;
             send(push ? s.effect : Effect{kModeOff});

@@ -52,11 +52,19 @@ The shipped ini leaves L2 to the game on boats (it is reverse there) and turns t
 
 Every car's throttle and brake resistance comes from its own stats, nothing random: two cars with the same stats feel the same, and any difference moves the feel.
 
-- **Weight**: the main one. A small car barely resists, a normal car a little, a van a lot, a bus or truck close to the controller's maximum. Heavier cars' brakes also bite later, and their knocks are slower and harder.
+- **Weight**: the main one. A small car barely resists, a pickup about 68, a big sedan 80, a van 85, a bus or truck 91 on the throttle. Buses and trucks have a lighter brake (75). Heavier cars' brakes also bite later, and their knocks are slower and harder.
 - **Length**: bigger vehicles push back a little more on the throttle.
 - **Top speed**: faster cars have a lighter throttle with some free travel before it resists, and brakes that bite earlier and firmer.
 
 Kickback uses the DualSense's simple resistance mode, which takes a force from 0 to 255, so cars only a little apart still differ.
+
+## The brake
+
+L2 works like a real brake pedal. Kickback reads how far it is pressed and sets the force for that point:
+
+- **Free travel**: at first only a light return spring, like the slack at the top of a real pedal. Heavier vehicles have more of it (a bus's air brakes the most).
+- **Then it builds**: slowly while the pads close up, then faster and faster once they clamp, up to the car's full brake force at the floor.
+- **ABS**: braking hard (past about half) while the tyres slide, the pedal pulses about 15 times a second, as ABS does.
 
 `vise.log` shows each car you drive with its model hash, weight, top speed, length and the throttle and brake force it got. To hand-tune one car, add a section named after its model (`[car:tempesta]`) or its hash from the log (`[car:0x1234ABCD5678EF90]`) with any of the keys above. It applies on top of everything else.
 

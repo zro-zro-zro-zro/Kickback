@@ -233,6 +233,7 @@ struct Inputs {
     bool parked = false;         // in the driver seat with the engine off
     bool tick_on = true;         // kicks: in the push half of a kick
     Surface surface = Surface::Grip;  // the ground under the car
+    std::uint8_t brake_pos = 0;  // how far L2 is pressed, 0..255 (read from the pad)
 };
 
 // Per trigger: what larp last wanted, whether the pad holds ours, and what
@@ -271,6 +272,28 @@ inline Effect encode_rigid(int start, int force)
 }
 
 inline int scaled(int force, int percent) { return (force * percent + 50) / 100; }
+
+// A real brake pedal, by how far it is pressed: a short free travel against a
+// light return spring, then the force rises slowly while the pads close up and
+// climbs ever faster once they clamp, reaching the car's full brake force at
+// the end of the pull. The pad's simple mode holds one force, so this is sent
+// again as the trigger moves.
+inline Effect real_brake(const Config& cfg, const Inputs& in)
+{
+    const int full = scaled(cfg.b_force, cfg.brake_strength);
+    const float p = static_cast<float>(in.brake_pos) / 255.0f;
+    const float bite = static_cast<float>(cfg.b_start) / 255.0f;  // the end of the free travel
+    float share;
+    if (p <= bite) {
+        share = 0.06f;                                    // return spring only
+    } else {
+        const float u = (p - bite) / (1.0f - bite);       // 0 at the bite point, 1 at the floor
+        share = 0.12f + 0.88f * u * u * (0.55f + 0.45f * u); // slow, then steep
+    }
+    int f = static_cast<int>(static_cast<float>(full) * share + 0.5f);
+    if (f < 1) f = 1;
+    return encode_rigid(0, f);
+}
 
 inline Effect throttle_effect(const Config& cfg, const State& st)
 {
@@ -316,6 +339,13 @@ inline Plan plan(const Config& cfg, const Inputs& in, const State& st)
             const Effect t = encode_ticks(static_cast<std::uint8_t>(amp), static_cast<std::uint8_t>(hz), cfg.tick_from);
             p.r2_set = p.l2_set = true;
             p.r2 = p.l2 = t;
+            if (cfg.rigid && cfg.brake_custom && in.brake_pos > 140) {
+                // Braking hard while the tyres slide: ABS. The pedal pulses
+                // quickly against the foot (about 15 times a second) all along the pull.
+                int a = amp + 1;
+                if (a > 8) a = 8;
+                p.l2 = encode_ticks(static_cast<std::uint8_t>(a), 15, 0);
+            }
             return p;
         }
         if (in.tick_on) {
@@ -338,7 +368,7 @@ inline Plan plan(const Config& cfg, const Inputs& in, const State& st)
         p.r2 = encode_rigid(cfg.t_start, scaled(cfg.t_force, cfg.strength));
         if (cfg.brake_custom) {
             p.l2_set = true;
-            p.l2 = encode_rigid(cfg.b_start, scaled(cfg.b_force, cfg.brake_strength));
+            p.l2 = real_brake(cfg, in);
         }
         return p;
     }
@@ -502,7 +532,8 @@ inline float log2_rough(float v)
     float d = 0.0f;
     while (v >= 2.0f) { v *= 0.5f; d += 1.0f; }
     while (v < 1.0f) { v *= 2.0f; d -= 1.0f; }
-    return d + (v - 1.0f) * (1.3466f - 0.3466f * v); // fits log2 on [1, 2)
+    const float x = v - 1.0f;
+    return d + x * (1.4427f + x * (-0.7213f + x * 0.2787f)); // log2(1 + x) on [0, 1), within ~0.01
 }
 
 inline int round_int(float v) { return static_cast<int>(v < 0 ? v - 0.5f : v + 0.5f); }
@@ -554,12 +585,29 @@ inline Config personalize(Config c, const CarStats& s)
     // The same weight scale, but not stopping at 2600 kg (a 4500 kg bus ~1.5, a
     // 9000 kg truck ~2.2), so the big ones differ too.
     const float mass_x = s.mass > 1.0f ? log2_rough((s.mass < 900.0f ? 900.0f : s.mass) / 900.0f) / 1.53f : 0.45f;
-    // Above 120 the pad gets close to its limit: the rest is eased in, so a bus
-    // is still harder than a van and a truck harder than a bus.
-    auto ease = [](float f) { return f <= 120.0f ? f : 255.0f - 135.0f * 120.0f / f; };
-    c.t_force = round_int(ease(times2(2.4f + 5.2f * mass_x + 1.2f * (big - 0.35f) - 2.0f * (fast - 0.5f))));
+    // The force each car ends up with, tuned by hand on reference vehicles:
+    // a car's raw value (from its stats above) is placed between the two
+    // nearest reference points, on a ratio scale, so every car still gets its
+    // own force. The raw values are those of a 950 kg small car, a 1490 kg pickup,
+    // a 1875 kg sedan, a 2325 kg van and a 4535 kg bus.
+    struct P { float raw, force; };
+    auto place = [&times2](float f, const P* p, int n) {
+        if (f <= p[0].raw) return p[0].force * f / p[0].raw;
+        for (int i = 1; i < n; ++i)
+            if (f < p[i].raw) {
+                const float t = log2_rough(f / p[i - 1].raw) / log2_rough(p[i].raw / p[i - 1].raw);
+                return p[i - 1].force * times2(t * log2_rough(p[i].force / p[i - 1].force));
+            }
+        return p[n - 1].force;
+    };
+    // Throttle: small car 12, pickup 68, big sedan 80, van 85, bus and truck 91.
+    static constexpr P kThrottle[] = {{5.76f, 12}, {27.77f, 68}, {58.6f, 80}, {165.5f, 85}, {2984, 91}};
+    // Brake: small car 18, then the same as the throttle up to the van; buses
+    // and trucks lighter (75).
+    static constexpr P kBrake[] = {{8.28f, 18}, {38.0f, 68}, {85.13f, 80}, {150.75f, 85}, {1132, 75}};
+    c.t_force = round_int(place(times2(2.4f + 5.2f * mass_x + 1.2f * (big - 0.35f) - 2.0f * (fast - 0.5f)), kThrottle, 5));
     c.t_start = round_int(10.0f + 50.0f * fast - 15.0f * heavy);                 // fast cars: free travel first
-    c.b_force = round_int(ease(times2(3.4f + 4.9f * mass_x + 1.0f * (grip - 0.5f) + 1.0f * (fast - 0.5f))));
+    c.b_force = round_int(place(times2(3.4f + 4.9f * mass_x + 1.0f * (grip - 0.5f) + 1.0f * (fast - 0.5f)), kBrake, 5));
     c.b_start = round_int(15.0f + 40.0f * heavy - 20.0f * grip - 10.0f * fast); // the bite point
     auto cl = [](int& v, int lo, int hi) { v = v < lo ? lo : (v > hi ? hi : v); };
     cl(c.t_force, 1, 255); cl(c.t_start, 0, 200); cl(c.b_force, 1, 255); cl(c.b_start, 0, 200);
