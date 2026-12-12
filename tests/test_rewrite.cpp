@@ -371,6 +371,24 @@ int main()
         CHECK(plan(b, in, st).l2[0] == kModeVibration && plan(b, in, st).l2[9] == 15);
     }
 
+
+    // The throttle eases over its last 20%: full force until 80% down, a quarter from 90%.
+    {
+        Config t;
+        t.rigid = true;
+        t.t_force = 91;
+        Inputs in;
+        in.driving = true;
+        State st;
+        in.throttle_pos = 150;
+        CHECK(plan(t, in, st).r2[2] == 91);
+        in.throttle_pos = 204;
+        CHECK(plan(t, in, st).r2[2] == 91);
+        in.throttle_pos = 255;
+        const int floor = plan(t, in, st).r2[2];
+        CHECK(floor >= 22 && floor <= 24);
+    }
+
     std::printf(failures ? "%d failure(s)\n" : "all tests passed\n", failures);
     return failures ? 1 : 0;
 }

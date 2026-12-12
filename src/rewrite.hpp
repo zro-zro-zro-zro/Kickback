@@ -234,6 +234,7 @@ struct Inputs {
     bool tick_on = true;         // kicks: in the push half of a kick
     Surface surface = Surface::Grip;  // the ground under the car
     std::uint8_t brake_pos = 0;  // how far L2 is pressed, 0..255 (read from the pad)
+    std::uint8_t throttle_pos = 0; // how far R2 is pressed, 0..255 (read from the pad)
 };
 
 // Per trigger: what larp last wanted, whether the pad holds ours, and what
@@ -272,6 +273,21 @@ inline Effect encode_rigid(int start, int force)
 }
 
 inline int scaled(int force, int percent) { return (force * percent + 50) / 100; }
+
+// The throttle: the car's force over the first 80% of the pull; over the last
+// 20% it drops to a quarter (by 90%), so holding it floored on a long drive is
+// comfortable (a real accelerator also takes less force to hold than to push).
+inline Effect real_throttle(const Config& cfg, const Inputs& in)
+{
+    const int full = scaled(cfg.t_force, cfg.strength);
+    const float p = static_cast<float>(in.throttle_pos) / 255.0f;
+    float share = 1.0f;
+    if (p > 0.8f)
+        share = p >= 0.9f ? 0.25f : 1.0f - 0.75f * (p - 0.8f) / 0.1f; // 100% at 80% down, 25% from 90%
+    int f = static_cast<int>(static_cast<float>(full) * share + 0.5f);
+    if (f < 1) f = 1;
+    return encode_rigid(cfg.t_start, f);
+}
 
 // A real brake pedal, by how far it is pressed: a short free travel against a
 // light return spring, then the force rises slowly while the pads close up and
@@ -365,7 +381,7 @@ inline Plan plan(const Config& cfg, const Inputs& in, const State& st)
     }
     if (cfg.rigid) {
         p.r2_set = true;
-        p.r2 = encode_rigid(cfg.t_start, scaled(cfg.t_force, cfg.strength));
+        p.r2 = real_throttle(cfg, in);
         if (cfg.brake_custom) {
             p.l2_set = true;
             p.l2 = real_brake(cfg, in);

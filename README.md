@@ -58,6 +58,10 @@ Every car's throttle and brake resistance comes from its own stats, nothing rand
 
 Kickback uses the DualSense's simple resistance mode, which takes a force from 0 to 255, so cars only a little apart still differ.
 
+## The throttle
+
+R2 has the car's force over the first 80% of the pull. Over the last 20% it drops to a quarter (by 90%), so holding it floored on a long drive is comfortable, as a real accelerator takes less force to hold than to push.
+
 ## The brake
 
 L2 works like a real brake pedal. Kickback reads how far it is pressed and sets the force for that point:

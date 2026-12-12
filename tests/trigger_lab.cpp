@@ -54,6 +54,10 @@ bool open_pad()
                 g_pad = h;
                 g_len = caps.OutputReportByteLength;
                 g_in_len = caps.InputReportByteLength;
+                // Over Bluetooth the pad sends short reports until its calibration is
+                // read; reading it switches it to the full ones, which carry the triggers.
+                std::uint8_t feat[64] = {0x05};
+                HidD_GetFeature(h, feat, sizeof feat);
                 continue;
             }
         }
@@ -152,6 +156,7 @@ struct Sample {
     Effect effect;
     int kick_hz;   // >0: the program pushes and lets go itself, this many times a second
     int brake_full = 0, brake_bite = 0; // >0: a live real brake on L2 with this full force
+    int gas_full = 0, gas_start = 0;    // >0: a live throttle on R2 with this force
 };
 
 } // namespace
@@ -166,11 +171,10 @@ int main()
     }
     const Sample samples[10] = {
         {"off", Effect{kModeOff}, 0},
-        {"pickup: the brake NOW (one flat force 68)", rigid(23, 68), 0},
-        {"pickup: REAL brake (free travel, then builds up to 68)", Effect{kModeOff}, 0, 68, 26},
-        {"big sedan: REAL brake (up to 80)", Effect{kModeOff}, 0, 80, 36},
-        {"bus: REAL brake (long free travel, up to 75)", Effect{kModeOff}, 0, 75, 52},
-        {"ABS: what L2 does when you brake hard in a slide", encode_ticks(8, 15, 0), 0},
+        {"heavy truck throttle BEFORE: 91 all the way", rigid(0, 91), 0},
+        {"heavy truck throttle NOW: 91, dropping to 23 over the last 20%", Effect{kModeOff}, 0, 0, 0, 91, 0},
+        {"bus throttle NOW: 91, dropping to 23 over the last 20%", Effect{kModeOff}, 0, 0, 0, 91, 9},
+        {"van throttle NOW: 85, dropping to 21 over the last 20%", Effect{kModeOff}, 0, 0, 0, 85, 20},
     };
 
     std::printf("Kickback trigger lab - %s\n\n", g_len >= 78 ? "Bluetooth" : "USB");
@@ -196,25 +200,39 @@ int main()
             }
         }
         const Sample& s = samples[cur];
-        if (s.brake_full > 0) {
+        if (s.brake_full > 0 || s.gas_full > 0) {
             // Live: read L2 and set the force for where it is, as Kickback does.
             std::vector<std::uint8_t> in(g_in_len ? g_in_len : 78);
             DWORD got = 0;
             std::uint8_t l2 = 0, r2 = 0;
-            if (ReadFile(g_pad, in.data(), static_cast<DWORD>(in.size()), &got, nullptr) && read_triggers(in.data(), got, l2, r2)) {
+            const bool read = ReadFile(g_pad, in.data(), static_cast<DWORD>(in.size()), &got, nullptr) != 0;
+            if (read && !read_triggers(in.data(), got, l2, r2)) {
+                static DWORD warned = 0;
+                if (GetTickCount() - warned > 1000) {
+                    warned = GetTickCount();
+                    std::printf("\rcan't read the triggers (report 0x%02X, %lu bytes)        ", in[0], got);
+                }
+                continue;
+            }
+            if (read) {
                 static int last = -1;
                 Config c;
                 c.rigid = true;
                 c.brake_custom = true;
                 c.b_force = s.brake_full;
                 c.b_start = s.brake_bite;
+                c.t_force = s.gas_full;
+                c.t_start = s.gas_start;
                 Inputs i;
                 i.brake_pos = static_cast<std::uint8_t>(l2 / 6 * 6);
-                const Effect e = real_brake(c, i);
+                i.throttle_pos = static_cast<std::uint8_t>(r2 / 6 * 6);
+                const Effect e = s.gas_full > 0 ? real_throttle(c, i) : real_brake(c, i);
                 if (e[2] != last) {
                     last = e[2];
                     send(e);
                 }
+                std::printf("\r%s %3d%%   force %3d      ", s.gas_full > 0 ? "R2" : "L2",
+                            (s.gas_full > 0 ? r2 : l2) * 100 / 255, e[2]);
             }
             continue;
         }

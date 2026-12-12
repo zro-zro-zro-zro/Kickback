@@ -37,7 +37,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.8.0";
+constexpr const char* kVersion = "1.8.1";
 
 using WriteFileFn = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 
@@ -61,6 +61,8 @@ std::atomic<std::uint8_t> g_seen_l2{0};   // mode byte of the last L2 effect the
 std::atomic<std::uint8_t> g_seen_r2{0};   // mode byte of the last R2 effect the pad got
 std::atomic<std::uint8_t> g_throttle{0};  // R2 position from the pad, 0..255
 std::atomic<std::uint8_t> g_brake{0};     // L2 position from the pad, in steps of 6
+std::atomic<std::uint8_t> g_gas{0};       // R2 position from the pad, in steps of 6
+bool g_gas_was_deep = false;              // reader thread only
 std::atomic<unsigned> g_logged{~0u};
 std::atomic<bool> g_toggle_down{false};
 int g_toggle_key = '0';
@@ -171,6 +173,7 @@ BOOL WINAPI hooked_write(HANDLE h, LPCVOID buf, DWORD len, LPDWORD written, LPOV
         // to finish before touching it again, so editing it here is safe.
         AcquireSRWLockExclusive(&g_lock);
         g_in.brake_pos = g_brake.load();
+        g_in.throttle_pos = g_gas.load();
         tf::rewrite(r, len, g_cfg, g_in, g_state);
         note_sent(r, len);
         g_pad = h;
@@ -209,6 +212,7 @@ DWORD WINAPI sender(void*)
         if (!kicked && kicking)
             g_in.tick_on = !g_in.tick_on;
         g_in.brake_pos = g_brake.load();
+        g_in.throttle_pos = g_gas.load();
         if (g_pad && !g_last.empty()) {
             report = g_last;
             if (tf::triggers_only_report(report.data(), report.size(), g_cfg, g_in, g_state)) {
@@ -309,6 +313,13 @@ DWORD WINAPI reader(void*)
                 if (b != g_brake.load()) {
                     g_brake = b;
                     SetEvent(g_kick);
+                }
+                const std::uint8_t t = static_cast<std::uint8_t>(r2 / 6 * 6);
+                if (t != g_gas.load()) {
+                    g_gas = t;
+                    if (t >= 198 || g_gas_was_deep) // only the last 20% changes the throttle
+                        SetEvent(g_kick);
+                    g_gas_was_deep = t >= 198;
                 }
             }
         }
@@ -728,6 +739,7 @@ void VISE_CALL on_tick(void*, double)
         in.parked = seated && !engine;
         in.surface = g_surface;
         in.brake_pos = g_brake.load();
+        in.throttle_pos = g_gas.load();
         AcquireSRWLockExclusive(&g_lock);
         if (g_in.driving != in.driving || g_in.tick != in.tick || g_in.parked != in.parked ||
             g_in.surface != in.surface) {
